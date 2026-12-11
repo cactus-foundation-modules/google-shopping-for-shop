@@ -43,6 +43,10 @@ const GRACE_MINUTES = 120
  *  worth of other jobs behind it. */
 const ATTEMPTS = 2
 
+/** How many products are asked about at once. Each is one GET; four keeps a
+ *  sample of twenty to a handful of round trips without leaning on Google. */
+const CONCURRENCY = 4
+
 /** How many stored disagreements are looked at again per run. The panel shows
  *  twenty; this is comfortably more, and it costs no calls to Google. */
 const RESCORE_LIMIT = 100
@@ -88,6 +92,17 @@ async function rescoreDisagreements(): Promise<void> {
   }
 }
 
+export type ReconcileOptions = {
+  /** Epoch milliseconds after which no new item is asked about. Whatever is
+   *  left keeps its old stamp, so it is first in the sample next run. */
+  deadline?: number
+  /** Ends a request still in flight at the caller's hard stop. An item cut off
+   *  is counted as unread, exactly like any other reply we could not get. */
+  signal?: AbortSignal
+}
+
+type CheckResult = 'agrees' | 'differs' | 'missing' | 'unread'
+
 /**
  * Compares a sample of what we sent against what Google holds.
  *
@@ -95,7 +110,7 @@ async function rescoreDisagreements(): Promise<void> {
  * them to this one. A refusal on ONE item leaves that item's own stamp alone,
  * so it comes round again next hour rather than being recorded as agreeing.
  */
-export async function runPushReconcile(): Promise<ReconcileOutcome> {
+export async function runPushReconcile(options: ReconcileOptions = {}): Promise<ReconcileOutcome> {
   const settings = await getGsfSettings()
   if (!settings.pricePushEnabled) return skip('off')
   // Same master switch the worker honours: a shop that has switched its feed
@@ -105,67 +120,78 @@ export async function runPushReconcile(): Promise<ReconcileOutcome> {
   if (!settings.merchantId) return skip('no-merchant-id')
   if (!settings.feedLabel) return skip('no-feed-label')
   if (!settings.pushDataSourceId) return skip('not-set-up')
+  const merchantId = settings.merchantId
+  const feedLabel = settings.feedLabel
 
   await rescoreDisagreements()
 
   const sample = await sampleForReconcile(settings.pushReconcileSample, GRACE_MINUTES)
   if (sample.length === 0) return skip('nothing-to-check')
 
-  let agrees = 0
-  let differs = 0
-  let unread = 0
-  let missing = 0
+  const outOfTime = () =>
+    (options.deadline !== undefined && Date.now() > options.deadline) || options.signal?.aborted === true
 
-  for (const row of sample) {
+  /** One item: ask Google, record what it said, say which kind of answer it was. */
+  const checkOne = async (row: (typeof sample)[number]): Promise<CheckResult> => {
     const segment = productResourceSegment({
       contentLanguage: settings.contentLanguage,
-      feedLabel: settings.feedLabel,
+      feedLabel,
       offerId: row.itemId,
     })
-    if (!segment) {
-      unread++
-      continue
-    }
+    if (!segment) return 'unread'
 
     let raw: unknown
     try {
       raw = await merchantRequest<unknown>(
-        `products/v1/accounts/${settings.merchantId}/products/${segment}`,
-        { method: 'GET', attempts: ATTEMPTS },
+        `products/v1/accounts/${merchantId}/products/${segment}`,
+        { method: 'GET', attempts: ATTEMPTS, ...(options.signal ? { signal: options.signal } : {}) },
       )
     } catch (error) {
       // A 404 means Google is not holding this product at all - which, for an
       // item we believe we sent minutes-to-hours ago and that the feed still
       // carries, is a real disagreement and not a reading failure.
       if (error instanceof GoogleApiError && error.status === 404) {
-        missing++
         await recordReconcile(row.itemId, 'differs', {
           sent: row.snapshot,
           google: null,
           missing: true,
           checkedAt: new Date().toISOString(),
         })
-        continue
+        return 'missing'
       }
       // Anything else and we simply did not find out. The stamp is left where
       // it was so this item is first in the queue next hour.
-      unread++
-      continue
+      return 'unread'
     }
 
     const google = snapshotFromProduct(raw)
-    if (!google) {
-      unread++
-      continue
-    }
+    if (!google) return 'unread'
 
     if (googleShowsSameOffer(row.snapshot, google)) {
-      agrees++
       await recordReconcile(row.itemId, 'agrees', null)
-    } else {
-      differs++
-      const difference: Difference = { sent: row.snapshot, google, checkedAt: new Date().toISOString() }
-      await recordReconcile(row.itemId, 'differs', difference)
+      return 'agrees'
+    }
+    const difference: Difference = { sent: row.snapshot, google, checkedAt: new Date().toISOString() }
+    await recordReconcile(row.itemId, 'differs', difference)
+    return 'differs'
+  }
+
+  let agrees = 0
+  let differs = 0
+  let unread = 0
+  let missing = 0
+
+  // A few at a time, and never past the caller's deadline. Twenty one-by-one
+  // GETs took sixteen seconds on a live shop, which with the send in front of
+  // it was enough to run the hourly job past the scheduler's cut-off.
+  for (let start = 0; start < sample.length; start += CONCURRENCY) {
+    if (outOfTime()) break
+    const results = await Promise.all(sample.slice(start, start + CONCURRENCY).map(checkOne))
+    for (const result of results) {
+      if (result === 'agrees') agrees++
+      else if (result === 'differs') differs++
+      else if (result === 'missing') missing++
+      else unread++
     }
   }
 

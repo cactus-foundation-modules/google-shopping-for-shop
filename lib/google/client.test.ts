@@ -241,6 +241,26 @@ describe('merchant requests', () => {
     // token, 401, token, 401 - and then it stops.
     expect(impl).toHaveBeenCalledTimes(4)
   })
+
+  it('stops waiting out a long Retry-After the moment the caller gives up', async () => {
+    // The hourly push passes a signal tied to the scheduler's cut-off. A ten
+    // second backoff that ignored it carried a run past that cut-off and the
+    // whole job was reported as failed.
+    const { impl } = stubFetch([
+      TOKEN_OK,
+      { status: 429, body: { error: { message: 'Quota exceeded' } }, headers: { 'retry-after': '10' } },
+      { status: 200, body: { done: true } },
+    ])
+    const startedAt = Date.now()
+    const error = await merchantRequest('reports/v1/accounts/7/x', {
+      credentials: CREDENTIALS,
+      signal: AbortSignal.timeout(50),
+    }).catch((e: unknown) => e)
+    expect(Date.now() - startedAt).toBeLessThan(2_000)
+    expect((error as Error).name).toBe('TimeoutError')
+    // token, 429 - and no retry once the signal had fired.
+    expect(impl).toHaveBeenCalledTimes(2)
+  })
 })
 
 describe('report paging', () => {

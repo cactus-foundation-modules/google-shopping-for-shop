@@ -91,8 +91,20 @@ export function requireGoogleCredentials(explicit?: GoogleCredentials): GoogleCr
   return credentials
 }
 
-function sleep(ms: number): Promise<void> {
-  return ms > 0 ? new Promise((resolve) => setTimeout(resolve, ms)) : Promise.resolve()
+/** Waits `ms`, or less if `signal` gives up first. Never rejects: the caller
+ *  checks the signal straight afterwards and throws its reason, so a backoff of
+ *  ten seconds cannot carry a request past the deadline its caller set. */
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal?.aborted) return Promise.resolve()
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', done)
+      resolve()
+    }
+    const timer = setTimeout(done, ms)
+    signal?.addEventListener('abort', done, { once: true })
+  })
 }
 
 /** How long to wait before attempt number `attempt` (1-based, so the first
@@ -253,9 +265,12 @@ export async function merchantRequest<T>(path: string, options: RequestOptions =
   while (attempt <= attempts) {
     if (waitFirst) {
       const retryAfter = lastError instanceof GoogleApiError ? lastError.retryAfter : null
-      await sleep(backoffMs(attempt, retryBaseMs, retryAfter))
+      await sleep(backoffMs(attempt, retryBaseMs, retryAfter), options.signal)
     }
     waitFirst = false
+    // Before every attempt, retries included: a caller's deadline that passed
+    // during the backoff ends the request here rather than one fetch later.
+    options.signal?.throwIfAborted()
 
     // Inside the loop: the token can expire between one attempt and the next.
     const token = await getAccessToken({ credentials, attempts, retryBaseMs })

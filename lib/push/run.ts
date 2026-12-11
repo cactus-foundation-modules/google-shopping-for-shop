@@ -109,6 +109,17 @@ export type PushRunOptions = {
    *  feed no longer carries, wherever they are, rather than only the ones that
    *  happened to be queued. */
   sweep?: boolean
+  /** Epoch milliseconds after which no new send is started, on top of the
+   *  run's own SEND_BUDGET_MS. The cron passes one because the site's scheduler
+   *  cuts a job off at whatever is left of ITS minute, which is less than the
+   *  sixty seconds a module route is allowed - and a run cut off mid-reply
+   *  reaches the owner as a failed task even though every send landed. */
+  deadline?: number
+  /** Ends any request still in flight. Passed with `deadline`: the deadline
+   *  stops new work, this stops a slow reply or a long backoff from carrying
+   *  the run past it. An item cut off here is recorded as refused and retried
+   *  next run, which is safe because an insert replaces rather than adds. */
+  signal?: AbortSignal
 }
 
 function skipped(reason: PushSkipReason): PushRunOutcome {
@@ -136,9 +147,20 @@ type SendContext = {
   feedLabel: string
   contentLanguage: string
   dataSource: string
+  signal?: AbortSignal
 }
 
-type SendResult = { itemId: string; ok: boolean; confirmed: boolean; snapshot: PushSnapshot; message?: string }
+type SendResult = {
+  itemId: string
+  ok: boolean
+  confirmed: boolean
+  snapshot: PushSnapshot
+  message?: string
+  /** Cut off by the caller's hard stop rather than answered by Google. Not
+   *  recorded either way: it is not a refusal, and nothing about the item has
+   *  changed, so the next run simply sends it again. */
+  abandoned?: true
+}
 
 /**
  * One item to Merchant Center.
@@ -157,28 +179,30 @@ async function sendOne(context: SendContext, item: FeedItem): Promise<SendResult
   try {
     const reply = await merchantRequest<{ name?: string; offerId?: string }>(
       `products/v1/accounts/${context.merchantId}/productInputs:insert?dataSource=${encodeURIComponent(context.dataSource)}`,
-      { method: 'POST', body },
+      { method: 'POST', body, ...(context.signal ? { signal: context.signal } : {}) },
     )
     const confirmed = typeof reply?.name === 'string' || typeof reply?.offerId === 'string'
     return { itemId: item.id, ok: true, confirmed, snapshot }
   } catch (error) {
+    if (context.signal?.aborted) return { itemId: item.id, ok: false, confirmed: false, snapshot, abandoned: true }
     return { itemId: item.id, ok: false, confirmed: false, snapshot, message: messageOf(error, 'Google refused it') }
   }
 }
 
 /** Takes our supplemental input for one item back out. A 404 is success: it
  *  means somebody has already removed it, which is the state we were after. */
-async function removeOne(context: SendContext, itemId: string): Promise<{ ok: boolean; message?: string }> {
+async function removeOne(context: SendContext, itemId: string): Promise<{ ok: boolean; message?: string; abandoned?: true }> {
   const segment = productResourceSegment({ contentLanguage: context.contentLanguage, feedLabel: context.feedLabel, offerId: itemId })
   if (!segment) return { ok: false, message: 'That item has no name Google would recognise.' }
   try {
     await merchantRequest(
       `products/v1/accounts/${context.merchantId}/productInputs/${segment}?dataSource=${encodeURIComponent(context.dataSource)}`,
-      { method: 'DELETE' },
+      { method: 'DELETE', ...(context.signal ? { signal: context.signal } : {}) },
     )
     return { ok: true }
   } catch (error) {
     if (error instanceof GoogleApiError && error.status === 404) return { ok: true }
+    if (context.signal?.aborted) return { ok: false, abandoned: true }
     return { ok: false, message: messageOf(error, 'Google refused it') }
   }
 }
@@ -324,6 +348,7 @@ async function sendEverything(
     feedLabel: account.feedLabel,
     contentLanguage: account.contentLanguage,
     dataSource: `accounts/${account.merchantId}/dataSources/${account.dataSourceId}`,
+    ...(options.signal ? { signal: options.signal } : {}),
   }
 
   const queue = await readQueue(MAX_QUEUED_PER_RUN)
@@ -362,8 +387,9 @@ async function sendEverything(
     else trackedByParent.set(row.parentId, [row.itemId])
   }
 
-  const deadline = Date.now() + SEND_BUDGET_MS
-  const outOfTime = () => Date.now() > deadline
+  // Whichever comes first: this run's own send budget, or the caller's.
+  const deadline = Math.min(Date.now() + SEND_BUDGET_MS, options.deadline ?? Number.POSITIVE_INFINITY)
+  const outOfTime = () => Date.now() > deadline || options.signal?.aborted === true
 
   let sent = 0
   let unchanged = 0
@@ -376,6 +402,7 @@ async function sendEverything(
 
   /** Sends one item and records whichever answer came back. */
   const record = async (result: SendResult, parentId: string): Promise<void> => {
+    if (result.abandoned) return
     if (result.ok) {
       await recordSent(result.itemId, parentId, result.snapshot, result.confirmed)
       sent++
@@ -387,9 +414,25 @@ async function sendEverything(
     }
   }
 
-  /** Takes one item's override back out of Merchant Center. */
-  const drop = async (itemId: string): Promise<void> => {
+  /** Sends `items` a few at a time, recording each answer, until they run out
+   *  or the time does. The retries and the sweep used to send one item at a
+   *  time, which on a catalogue walk spent most of the budget waiting on single
+   *  replies; the queue already went in fours, and so do these now. */
+  const sendAll = async (items: readonly FeedItem[]): Promise<void> => {
+    for (let start = 0; start < items.length; start += CONCURRENCY) {
+      if (outOfTime()) break
+      const batch = items.slice(start, start + CONCURRENCY)
+      for (const item of batch) handled.add(item.id)
+      const results = await Promise.all(batch.map(async (item) => ({ item, result: await sendOne(context, item) })))
+      for (const { item, result } of results) await record(result, parentOf(item))
+    }
+  }
+
+  /** Takes one item's override back out of Merchant Center. False only when
+   *  the caller's hard stop cut it off, so the item is still ours to remove. */
+  const drop = async (itemId: string): Promise<boolean> => {
     const outcome = await removeOne(context, itemId)
+    if (outcome.abandoned) return false
     if (outcome.ok) {
       await forgetItems([itemId])
       removed++
@@ -398,6 +441,7 @@ async function sendEverything(
       if (failures.length < 5) failures.push(outcome.message ?? 'Google refused it')
     }
     handled.add(itemId)
+    return true
   }
 
   // ---- What is queued -------------------------------------------------------
@@ -411,6 +455,7 @@ async function sendEverything(
     const results = await inBatches(toSend, CONCURRENCY, (item) => sendOne(context, item))
     const parents = new Map(toSend.map((item) => [item.id, parentOf(item)]))
     for (const result of results) await record(result, parents.get(result.itemId) ?? result.itemId)
+    let cleared = !results.some((result) => result.abandoned)
 
     // Anything we hold for this listing that the feed no longer publishes: take
     // our override back out rather than leave Merchant Center holding a price
@@ -423,10 +468,8 @@ async function sendEverything(
     // nothing and left the children behind.
     const orphans = (trackedByParent.get(entry.productId) ?? [])
       .filter((itemId) => !live.has(itemId) && !handled.has(itemId))
-    let cleared = true
     for (const itemId of orphans) {
-      if (outOfTime()) { cleared = false; break }
-      await drop(itemId)
+      if (outOfTime() || !await drop(itemId)) { cleared = false; break }
     }
 
     // Only taken off the queue once everything it owns has been dealt with. A
@@ -446,13 +489,11 @@ async function sendEverything(
       .filter((row) => (row.failedAt !== null || row.reconcileResult === 'differs') && !handled.has(row.itemId) && live.has(row.itemId))
       .sort((a, b) => (a.failedAt?.getTime() ?? a.reconciledAt?.getTime() ?? 0) - (b.failedAt?.getTime() ?? b.reconciledAt?.getTime() ?? 0))
       .slice(0, MAX_RETRIES_PER_RUN)
-    for (const row of retries) {
-      if (outOfTime()) break
-      const item = live.get(row.itemId)
-      if (!item) continue
-      handled.add(row.itemId)
-      await record(await sendOne(context, item), parentOf(item))
-    }
+      .flatMap((row) => {
+        const item = live.get(row.itemId)
+        return item ? [item] : []
+      })
+    await sendAll(retries)
   }
 
   // ---- The sweep -----------------------------------------------------------
@@ -476,11 +517,7 @@ async function sendEverything(
     }
 
     // 2. Still in the feed and no longer what we sent - or never sent at all.
-    for (const item of sweepTargets(feed.items, state, handled).slice(0, MAX_SWEEP_SENDS)) {
-      if (outOfTime()) break
-      handled.add(item.id)
-      await record(await sendOne(context, item), parentOf(item))
-    }
+    await sendAll(sweepTargets(feed.items, state, handled).slice(0, MAX_SWEEP_SENDS))
   }
 
   const leftQueued = await queueDepth()
